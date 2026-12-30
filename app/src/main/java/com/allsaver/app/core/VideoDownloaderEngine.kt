@@ -1,8 +1,12 @@
 package com.allsaver.app.core
 
+import android.content.ContentValues
 import android.content.Context
 import android.media.MediaScannerConnection
+import android.net.Uri
+import android.os.Build
 import android.os.Environment
+import android.provider.MediaStore
 import com.yausername.youtubedl_android.YoutubeDL
 import com.yausername.youtubedl_android.YoutubeDLRequest
 import kotlinx.coroutines.Dispatchers
@@ -26,7 +30,9 @@ data class VideoDownloadProgress(
 )
 
 data class VideoDownloadResult(
-    val outputFile: File,
+    val outputFile: File?,
+    val contentUri: Uri?,
+    val displayPath: String,
     val title: String,
     val platform: SocialPlatform,
     val sizeBytes: Long
@@ -41,12 +47,15 @@ class VideoDownloaderEngine(private val context: Context) {
             Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MOVIES)
         }
         val dir = File(baseDir, "AllSaver")
-        if (!dir.exists() && !dir.mkdirs()) {
-            // Fallback to app-specific external dir if public storage is restricted
-            val fallback = File(context.getExternalFilesDir(null), "AllSaverMedia")
-            fallback.mkdirs()
-            return fallback
+        if (!dir.exists()) {
+            dir.mkdirs()
         }
+        return dir
+    }
+
+    private fun getStagingDir(processId: String): File {
+        val dir = File(context.cacheDir, "ytdl_staging/$processId")
+        dir.mkdirs()
         return dir
     }
 
@@ -78,59 +87,124 @@ class VideoDownloaderEngine(private val context: Context) {
             "Đường link video không hợp lệ"
         }
 
-        val outDir = getOutputDirectory(quality.isAudioOnly)
-        val beforeFiles = outDir.listFiles()?.map { it.name }?.toSet() ?: emptySet()
-
-        val request = YoutubeDLRequest(url).apply {
-            addOption("-o", "${outDir.absolutePath}/%(title).80s [%(id)s].%(ext)s")
-            addOption("--no-playlist")
-            addOption("--restrict-filenames")
-            addOption("-f", quality.formatSelector)
-            if (quality.isAudioOnly) {
-                addOption("-x")
-                addOption("--audio-format", "mp3")
-                addOption("--audio-quality", "0")
-            } else {
-                addOption("--merge-output-format", "mp4")
-            }
-            // Improve compatibility with TikTok/Facebook/YouTube
-            addOption("--no-check-certificates")
-            addOption(
-                "--user-agent",
-                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-            )
-        }
-
-        YoutubeDL.getInstance().execute(request, processId) { progress, etaInSeconds, line ->
-            onProgress(
-                VideoDownloadProgress(
-                    progressPercent = progress.coerceIn(0f, 100f),
-                    etaSeconds = etaInSeconds,
-                    statusLine = line ?: ""
+        // Download into app-private cache first so yt-dlp/ffmpeg always have POSIX write access (Android 10-15 Scoped Storage)
+        val stagingDir = getStagingDir(processId)
+        try {
+            val request = YoutubeDLRequest(url).apply {
+                addOption("-o", "${stagingDir.absolutePath}/%(title).80s [%(id)s].%(ext)s")
+                addOption("--no-playlist")
+                addOption("--restrict-filenames")
+                addOption("-f", quality.formatSelector)
+                if (quality.isAudioOnly) {
+                    addOption("-x")
+                    addOption("--audio-format", "mp3")
+                    addOption("--audio-quality", "0")
+                } else {
+                    addOption("--merge-output-format", "mp4")
+                }
+                addOption("--no-check-certificates")
+                addOption(
+                    "--user-agent",
+                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
                 )
-            )
+            }
+
+            YoutubeDL.getInstance().execute(request, processId) { progress, etaInSeconds, line ->
+                onProgress(
+                    VideoDownloadProgress(
+                        progressPercent = progress.coerceIn(0f, 100f),
+                        etaSeconds = etaInSeconds,
+                        statusLine = line ?: ""
+                    )
+                )
+            }
+
+            val stagedFile = stagingDir.listFiles()
+                ?.filter { it.isFile && !it.name.endsWith(".part") && !it.name.endsWith(".ytdl") }
+                ?.maxByOrNull { it.lastModified() }
+                ?: throw IllegalStateException("Tải xong nhưng không tìm thấy file đầu ra")
+
+            val sizeBytes = stagedFile.length()
+            val title = stagedFile.nameWithoutExtension
+            val platform = SocialPlatformDetector.detectPlatform(url)
+
+            return@withContext exportToMediaStoreOrPublicDir(stagedFile, quality.isAudioOnly, title, platform, sizeBytes)
+        } finally {
+            stagingDir.deleteRecursively()
+        }
+    }
+
+    private fun exportToMediaStoreOrPublicDir(
+        stagedFile: File,
+        isAudioOnly: Boolean,
+        title: String,
+        platform: SocialPlatform,
+        sizeBytes: Long
+    ): VideoDownloadResult {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val resolver = context.contentResolver
+            val collection = if (isAudioOnly) {
+                MediaStore.Audio.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+            } else {
+                MediaStore.Video.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+            }
+            val relPath = if (isAudioOnly) {
+                "${Environment.DIRECTORY_MUSIC}/AllSaver"
+            } else {
+                "${Environment.DIRECTORY_MOVIES}/AllSaver"
+            }
+            val mimeType = if (isAudioOnly) "audio/mpeg" else "video/mp4"
+
+            val values = ContentValues().apply {
+                put(MediaStore.MediaColumns.DISPLAY_NAME, stagedFile.name)
+                put(MediaStore.MediaColumns.MIME_TYPE, mimeType)
+                put(MediaStore.MediaColumns.RELATIVE_PATH, relPath)
+                put(MediaStore.MediaColumns.IS_PENDING, 1)
+            }
+
+            val uri = resolver.insert(collection, values)
+            if (uri != null) {
+                try {
+                    resolver.openOutputStream(uri)?.use { out ->
+                        stagedFile.inputStream().use { input ->
+                            input.copyTo(out, bufferSize = 16384)
+                        }
+                    } ?: throw IllegalStateException("Không thể mở luồng ghi MediaStore")
+
+                    values.clear()
+                    values.put(MediaStore.MediaColumns.IS_PENDING, 0)
+                    resolver.update(uri, values, null, null)
+
+                    // Also keep reference if public path is readable
+                    val publicFile = File(getOutputDirectory(isAudioOnly), stagedFile.name).takeIf { it.exists() }
+                    return VideoDownloadResult(
+                        outputFile = publicFile,
+                        contentUri = uri,
+                        displayPath = "$relPath/${stagedFile.name}",
+                        title = title,
+                        platform = platform,
+                        sizeBytes = sizeBytes
+                    )
+                } catch (e: Exception) {
+                    runCatching { resolver.delete(uri, null, null) }
+                    throw e
+                }
+            }
         }
 
-        val afterFiles = outDir.listFiles()?.filter { it.isFile } ?: emptyList()
-        val newFile = afterFiles
-            .filter { it.name !in beforeFiles }
-            .maxByOrNull { it.lastModified() }
-            ?: afterFiles.maxByOrNull { it.lastModified() }
-            ?: throw IllegalStateException("Tải xong nhưng không tìm thấy file đầu ra")
+        // Android 9 and below (or fallback)
+        val outDir = getOutputDirectory(isAudioOnly)
+        val destFile = File(outDir, stagedFile.name)
+        stagedFile.copyTo(destFile, overwrite = true)
+        MediaScannerConnection.scanFile(context, arrayOf(destFile.absolutePath), null, null)
 
-        // Notify Android MediaStore so the video appears in Gallery immediately
-        MediaScannerConnection.scanFile(
-            context,
-            arrayOf(newFile.absolutePath),
-            null,
-            null
-        )
-
-        VideoDownloadResult(
-            outputFile = newFile,
-            title = newFile.nameWithoutExtension,
-            platform = SocialPlatformDetector.detectPlatform(url),
-            sizeBytes = newFile.length()
+        return VideoDownloadResult(
+            outputFile = destFile,
+            contentUri = null,
+            displayPath = destFile.absolutePath,
+            title = title,
+            platform = platform,
+            sizeBytes = sizeBytes
         )
     }
 

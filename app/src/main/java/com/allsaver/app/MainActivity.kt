@@ -99,6 +99,7 @@ class MainActivity : ComponentActivity() {
                 AllSaverRoot(
                     viewModel = viewModel,
                     onOpenFile = ::openFileWithSystem,
+                    onOpenContentUri = ::openUriWithSystem,
                     onShareFile = ::shareFileWithSystem
                 )
             }
@@ -130,6 +131,14 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private fun openUriWithSystem(uri: android.net.Uri, mime: String) {
+        val intent = Intent(Intent.ACTION_VIEW).apply {
+            setDataAndType(uri, mime)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        runCatching { startActivity(Intent.createChooser(intent, "Mở bằng")) }
+    }
+
     private fun openFileWithSystem(file: File) {
         val uri = FileProvider.getUriForFile(this, "${packageName}.fileprovider", file)
         val ext = file.extension.lowercase()
@@ -159,6 +168,7 @@ class MainActivity : ComponentActivity() {
 fun AllSaverRoot(
     viewModel: MainViewModel,
     onOpenFile: (File) -> Unit,
+    onOpenContentUri: (android.net.Uri, String) -> Unit,
     onShareFile: (File) -> Unit
 ) {
     val selectedTab by viewModel.selectedTab.collectAsState()
@@ -257,7 +267,8 @@ fun AllSaverRoot(
                     onAnalyze = viewModel::analyzeVideo,
                     onDownload = viewModel::startVideoDownload,
                     onCancel = viewModel::cancelVideoDownload,
-                    onOpenFile = onOpenFile
+                    onOpenFile = onOpenFile,
+                    onOpenContentUri = onOpenContentUri
                 )
                 2 -> LibraryTab(
                     state = libraryState,
@@ -468,7 +479,8 @@ fun VideoDownloaderTab(
     onAnalyze: () -> Unit,
     onDownload: () -> Unit,
     onCancel: () -> Unit,
-    onOpenFile: (File) -> Unit
+    onOpenFile: (File) -> Unit,
+    onOpenContentUri: (android.net.Uri, String) -> Unit
 ) {
     val clipboard = LocalClipboardManager.current
 
@@ -620,10 +632,20 @@ fun VideoDownloaderTab(
                 Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text("Tải thành công!", fontWeight = FontWeight.Bold)
                     Text(
-                        "${res.outputFile.name} (${SocialPlatformDetector.formatBytes(res.sizeBytes)})",
+                        "${res.displayPath} (${SocialPlatformDetector.formatBytes(res.sizeBytes)})",
                         style = MaterialTheme.typography.bodySmall
                     )
-                    Button(onClick = { onOpenFile(res.outputFile) }, modifier = Modifier.fillMaxWidth()) {
+                    Button(
+                        onClick = {
+                            if (res.contentUri != null) {
+                                val mime = if (res.displayPath.endsWith(".mp3", ignoreCase = true)) "audio/mpeg" else "video/mp4"
+                                onOpenContentUri(res.contentUri, mime)
+                            } else if (res.outputFile != null) {
+                                onOpenFile(res.outputFile)
+                            }
+                        },
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
                         Icon(Icons.Default.PlayArrow, contentDescription = null)
                         Spacer(Modifier.width(6.dp))
                         Text("Mở / Phát ngay")

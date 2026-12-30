@@ -299,7 +299,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     it.copy(
                         isDownloading = false,
                         lastResult = result,
-                        statusMessage = "Đã lưu vào: ${result.outputFile.absolutePath}"
+                        statusMessage = "Đã lưu vào: ${result.displayPath}"
                     )
                 }
                 refreshLibrary()
