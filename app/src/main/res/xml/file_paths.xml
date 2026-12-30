@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<paths>
+    <files-path name="saved_sites" path="sites/" />
+    <files-path name="exports" path="exports/" />
+    <external-path name="external_movies" path="Movies/" />
+    <external-path name="external_music" path="Music/" />
+    <external-path name="external_downloads" path="Download/" />
+</paths>
